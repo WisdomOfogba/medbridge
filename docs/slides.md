@@ -7,7 +7,7 @@ Label all stock, news and impact numbers as simulated.
 
 ## 1. Title
 **MedBridge**: know what your patients will need before they arrive.
-**[TEAM NAME] - [ALL MEMBER NAMES]**
+**Team 246 Devs - Wisdom Ofogba (Software Engineer), Odusola Semilore (Data Scientist), Divine Banjoko (Product Manager and Designer)**
 10Alytics Global Hackathon 2026 · Health track · SDG 12
 
 ## 2. The problem
@@ -72,4 +72,4 @@ Honest note: Kano's alerts needed an emergency delivery; earlier signals = bigge
 
 ## 12. Thank you
 MedBridge: medicines on the shelf before the season hits.
-GitHub: [repo link] · Live demo: [Streamlit link] · [TEAM NAME, members, contacts]
+GitHub: [repo link] · Live demo: [Streamlit link] · Team 246 Devs: Wisdom Ofogba, Odusola Semilore, Divine Banjoko

@@ -6,6 +6,8 @@ alerts into explainable stock-up alerts for hospital pharmacies: which medicine,
 > ⚠️ **Hackathon prototype.** The weather can be live (Open-Meteo), but stock, dispensing history, news items and
 > demand rules are **simulated / proposed**. Stock planning only, not clinical advice.
 
+**Team 246 Devs**: Wisdom Ofogba (Software Engineer) · Odusola Semilore (Data Scientist) · Divine Banjoko (Product Manager and Designer)
+
 10Alytics Global Hackathon 2026 · **Health track** · SDG 12 (12.5 less waste and unnecessary procurement) · SDG 3
 
 ## The problem
