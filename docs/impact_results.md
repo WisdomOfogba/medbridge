@@ -1,34 +1,43 @@
 # Impact assessment - SIMULATION RESULTS
 
-> These are results from a simulation on invented data. They are **not** real-world impact and do not prove MedBridge works in Nigerian facilities.
+> Results from a simulation on invented stock, demand and news data. They are **not** real-world impact. They also assume the demand rules are correct, which still needs checking against real dispensing data.
 
-Setup: 3 simulated Lagos hospitals, 2 malaria medicines, 60 days, 500 runs with random daily demand (Poisson around each seeded forecast), routine monthly resupply of 30 days' demand arriving on days 10 and 40. MedBridge run = the two transfers the agent proposes in the demo (80 AL packs and 250 SP packs, Hospital B to Hospital R), approved by both pharmacists on day 0.
+Setup: 3 simulated hospitals (Kano, Abuja, Lagos) x 9 seasonal medicines, 14 days, 500 runs each, random daily demand around the signal-adjusted level. Both arms get the routine resupply on day 10. With MedBridge, the recommended extra order is placed today (emergency delivery on day 3 when the alert is already urgent).
 
-| Measure (mean over runs) | Without MedBridge | With MedBridge |
+## Totals across all 27 hospital-medicine pairs (mean per 14 days)
+
+| Measure | Without MedBridge | With MedBridge |
 |---|---|---|
-| Patient-demand units not met (all 3 hospitals, AL + SP) | 92.6 (90% range 63-125) | 1.9 (90% range 0-12) |
-| Facility-item stockout days | 13.8 (90% range 11-18) | 0.6 (90% range 0-3) |
-| Hospital R stockout days - Artemether-Lumefantrine | 5.2 (90% range 3-8) | 0.0 (90% range 0-0) |
-| Hospital R stockout days - Sulfadoxine-Pyrimethamine | 8.1 (90% range 6-11) | 0.0 (90% range 0-0) |
-| Units expired unused (all) | 264.2 (90% range 245-282) | 15.8 (90% range 0-34) |
-| Hospital B SP packs expired unused | 264.2 (90% range 245-282) | 14.9 (90% range 0-32) |
+| Stockout days | 6.7 | 0.1 |
+| Patient-demand units not met | 89 | 0 |
+| Extra units ordered | 0 | 698 |
 
-## Demo measures (direct counts from the prototype)
+## Per alert
 
-| Measure | Value |
-|---|---|
-| Shortage quantity covered (AL, Hospital R) | 80 packs, with no donor below its floor (A offered only its safe 10) |
-| Expiring units offered for use (SP, Hospital B to R) | 250 of 265 excess packs |
-| Unusable batches with a recorded handover | 1 expired AL batch (30 packs), demo certificate reference |
+| City | Medicine | Signals | Stockout days without -> with | Unmet units without -> with | Extra ordered |
+|---|---|---|---|---|---|
+| Kano | Oral rehydration salts (ORS) | Cholera / diarrhoea outbreak report | 1.6 -> 0.0 | 30 -> 0 | 138 |
+| Kano | Zinc 20mg dispersible tablets | Cholera / diarrhoea outbreak report | 2.2 -> 0.0 | 30 -> 0 | 102 |
+| Kano | Cough syrup (dextromethorphan) 100ml | Harmattan (dust / very dry air), Cold nights | 1.2 -> 0.0 | 18 -> 0 | 102 |
+| Kano | Lubricating eye drops 10ml | Harmattan (dust / very dry air) | 1.1 -> 0.0 | 7 -> 0 | 37 |
+| Kano | Vitamin C 100mg tablets | Harmattan (dust / very dry air), Cold nights | 0.1 -> 0.0 | 1 -> 0 | 108 |
+| Kano | Salbutamol 100mcg inhaler | Harmattan (dust / very dry air) | 0.0 -> 0.0 | 0 -> 0 | 3 |
+| Abuja | Cough syrup (dextromethorphan) 100ml | Harmattan (dust / very dry air), Cold nights | 0.4 -> 0.0 | 3 -> 0 | 63 |
+| Abuja | Vitamin C 100mg tablets | Harmattan (dust / very dry air), Cold nights | 0.0 -> 0.0 | 0 -> 0 | 55 |
+| Abuja | Loratadine 10mg tablets (antihistamine) | Harmattan (dust / very dry air) | 0.1 -> 0.1 | 0 -> 0 | 29 |
+| Lagos | Paracetamol 500mg tablets | Visitor surge | 0.0 -> 0.0 | 0 -> 0 | 36 |
+| Lagos | Oral rehydration salts (ORS) | Visitor surge | 0.0 -> 0.0 | 0 -> 0 | 14 |
+| Lagos | Artemether-Lumefantrine 20/120mg tablets | Visitor surge | 0.0 -> 0.0 | 0 -> 0 | 11 |
 
-## Expected benefits (not measured)
+## Reading the results
 
-- Fewer emergency purchases: the agent checks nearby safe stock before drafting a purchase request.
-- Less pharmaceutical waste (SDG 12.5) and recorded, regulated handover of what cannot be used (SDG 12.4).
-- Pharmacists keep control: every movement has two named approvals and an append-only history.
+- Urgent alerts (Kano) were already inside the resupply window: these results depend on an emergency delivery by day 3. On a normal 10-day lead time they would still run short, so earlier signals matter most.
+- In Abuja and Lagos the alerts mostly restore the safety margin rather than prevent stockouts in this window.
+- Orders are sized only for the resupply window (lead time + safety days), so MedBridge does not encourage bulk buying that later expires (SDG 12.5: less waste, less unnecessary procurement).
+- Items with no active signal get no extra order, which avoids blanket over-stocking.
 
 ## Limits
 
-- Invented demand, stock and distances (straight-line, not road travel time).
-- One scenario; real benefit depends on how often nearby facilities hold safe surplus, which still needs confirming with pharmacists.
-- Facility-to-facility transfers are not yet confirmed as permitted; a pilot needs PCN and NAFDAC advice.
+- Invented stock, dispensing history and news items; weather can be live but defaults to a simulated forecast.
+- Uplift percentages are proposed assumptions for pharmacist review, not clinical evidence.
+- Stock planning only: MedBridge gives no diagnosis or treatment advice.
