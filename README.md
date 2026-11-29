@@ -58,7 +58,9 @@ python -m medbridge.seed      # optional: (re)creates data/medbridge.db with sim
 streamlit run app.py          # the app also seeds itself on first run
 ```
 
-Open http://localhost:8501. **All demo accounts use the password `demo1234`.**
+**Live demo:** https://9p7mgaqezvfs5qd9bbeczg.streamlit.app/
+
+Locally, open http://localhost:8501. **All demo accounts use the password `demo1234`.**
 
 | User | Role | Hospital |
 |---|---|---|
