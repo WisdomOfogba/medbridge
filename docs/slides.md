@@ -72,4 +72,4 @@ Honest note: Kano's alerts needed an emergency delivery; earlier signals = bigge
 
 ## 12. Thank you
 MedBridge: medicines on the shelf before the season hits.
-GitHub: [repo link] · Live demo: [Streamlit link] · Team 246 Devs: Wisdom Ofogba, Odusola Semilore, Divine Banjoko
+GitHub: https://github.com/WisdomOfogba/medbridge · Live demo: https://9p7mgaqezvfs5qd9bbeczg.streamlit.app/ · Team 246 Devs: Wisdom Ofogba, Odusola Semilore, Divine Banjoko
