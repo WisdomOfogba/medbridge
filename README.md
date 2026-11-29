@@ -1,39 +1,50 @@
 # MedBridge
 
-**An agent that spots a likely drug shortage early and finds a nearby facility that can safely spare stock, for pharmacists to approve.**
+**Know what your patients will need before they arrive.** MedBridge turns weather forecasts and news or health
+alerts into explainable stock-up alerts for hospital pharmacies: which medicine, how much, by when, and why.
 
-> ⚠️ **Hackathon prototype on SIMULATED data.** It is not cleared for real medicine transfers or waste handling.
-> Facility-to-facility transfers in Nigeria are not yet confirmed as permitted; a real pilot needs advice from the
-> Pharmacy Council of Nigeria and NAFDAC.
+> ⚠️ **Hackathon prototype.** The weather can be live (Open-Meteo), but stock, dispensing history, news items and
+> demand rules are **simulated / proposed**. Stock planning only, not clinical advice.
 
-10Alytics Global Hackathon 2026 · **Health track** · SDG 12 (targets 12.5 reduce waste, 12.4 sound waste management)
+10Alytics Global Hackathon 2026 · **Health track** · SDG 12 (12.5 less waste and unnecessary procurement) · SDG 3
 
 ## The problem
 
-One facility runs short of a medicine while a facility nearby holds more than it will use before expiry. Items that
-do expire, and used supplies, also need a safe, recorded way out.
+Demand for common medicines moves with the seasons and with events. Harmattan brings dust, dry air and cold nights,
+and with them catarrh, coughs, allergies, asthma attacks and eye irritation. Outbreak reports bring diarrhoea cases.
+Festive seasons bring visitors into cities. Pharmacies that order from last month's averages run out just when
+patients arrive. Then they panic-buy, and the extra stock can sit and expire.
 
 ## What MedBridge does
 
-| Module | Question | Result |
+1. **Reads signals for each hospital's city.**
+   - Weather, 14-day forecast: dust, minimum humidity, night lows, rain and heat.
+   - News and health alerts: outbreak reports, Harmattan advisories, visitor surges. Staff can add ones they see.
+2. **Applies readable demand rules.** For example: *Harmattan → vitamin C +40%, cough syrup +50%,
+   antihistamines +40%, inhalers +35%, eye drops +60%*. The percentages are proposed for pharmacist review.
+3. **Forecasts the next resupply window** (lead time + safety days). It uses normal demand from the last 28 days of
+   dispensing, excluding stockout days, multiplied by each day's signals.
+4. **Alerts** when stock won't cover the expected demand. Each alert shows:
+   - how much to order, and the order-by date (or "urgent");
+   - when stock runs out;
+   - which signal, rule and source caused it;
+   - a daily demand chart.
+5. **Pharmacists decide.** They can draft a purchase request (never sent automatically), acknowledge an alert, or
+   dismiss it with a reason. Every action is logged.
+
+Orders are sized only for the resupply window, and items without a signal get no extra order. MedBridge helps
+hospitals stock *enough*, not *more*, which avoids waste from over-buying.
+
+### Demo scenario (simulated, late November)
+
+| Hospital | Signals | Alerts |
 |---|---|---|
-| 1. Track and forecast | What will run short, or expire unused? | An early warning with the numbers behind it |
-| 2. Safe exchange | Who nearby can safely help, or use this stock? | A transfer both pharmacists approve and track |
-| 3. Safe disposition | What happens to items that cannot be used? | A staff-confirmed route and a handover record |
+| Kano | Harmattan (dust 260+ µg/m³, humidity 12%), cold nights (13 °C), NCDC cholera report | Vitamin C, cough syrup, eye drops, inhalers, ORS, zinc |
+| Abuja | Moderate Harmattan, cool nights | Vitamin C, cough syrup, antihistamine |
+| Lagos | Humid, no Harmattan; festive visitor surge (+25%) from next week | Paracetamol, ORS, antimalarial |
 
-**Code does every calculation; the agent only searches, coordinates and explains. Only people approve a movement of stock.**
-
-### The shortage rescue (demo)
-
-1. Hospital R has **6 days** of Artemether-Lumefantrine against a **10-day** resupply (+4 safety days). It needs **80**.
-2. The agent finds Hospital A looks well stocked (150) but can **safely spare only 10**, and explains why.
-3. Hospital B can safely spare **188**, so the agent drafts a request to B for 80.
-4. B's pharmacist approves (stock is reserved), R's pharmacist accepts, staff record dispatch and receipt.
-5. Stock and days of cover update at both facilities.
-6. An expired batch is routed to regulated disposal with a demo handover record.
-
-Expiry rescue runs the other way: Hospital B's Sulfadoxine-Pyrimethamine will expire with 265 packs unused, and the
-agent offers 250 to Hospital R, which is short of it.
+Example: **Kano, vitamin C.** Normal demand is 20 packs a day, so 280 over 14 days. Harmattan (+40%) and cold nights
+(+20%) raise that to **448**. Stock is 340, which looked fine (17 days), so MedBridge advises **ordering 108 today**.
 
 ## Run it
 
@@ -41,117 +52,92 @@ Requires Python 3.10+.
 
 ```bash
 pip install -r requirements.txt
-python -m medbridge.seed          # optional: (re)creates data/medbridge.db with simulated data
-streamlit run app.py              # the app also seeds itself on first run
+python -m medbridge.seed      # optional: (re)creates data/medbridge.db with simulated data
+streamlit run app.py          # the app also seeds itself on first run
 ```
 
-Open http://localhost:8501 and sign in. **All demo accounts use the password `demo1234`.**
+Open http://localhost:8501. **All demo accounts use the password `demo1234`.**
 
-| User | Role | Facility |
+| User | Role | Hospital |
 |---|---|---|
-| `pharm_r` | Pharmacist | Hospital R (receiver in the demo) |
-| `pharm_a` | Pharmacist | Hospital A |
-| `pharm_b` | Pharmacist | Hospital B (donor in the demo) |
-| `admin_r` | Facility administrator (view only) | Hospital R |
-| `waste_r` | Waste officer | Hospital R |
-| `platform` | Platform administrator | all |
+| `pharm_k` | Pharmacist | Kano |
+| `pharm_a` | Pharmacist | Abuja |
+| `pharm_l` | Pharmacist | Lagos |
+| `admin_k` | Facility administrator (view only) | Kano |
+| `platform` | Platform administrator | all (choose a hospital) |
 
-**Demo walk-through:** sign in as `pharm_r` → *Agent* → *Run shortage rescue* → sign out, sign in as `pharm_b` →
-*Exchange* → *Approve as donor* → `pharm_r` → *Accept as receiver* → `pharm_b` → *Record dispatch* → `pharm_r` →
-*Confirm receipt* → *Dashboard* (warning gone) → `waste_r` → *Disposition* → flag batch `AL-R-2311` → confirm →
-record handover → close with a reference. *Demo tools → Reset simulated data* starts over.
+Screens:
+- **Demand alerts:** the main view.
+- **Signals:** the weather table, news items, an "add a news alert" form and the rules table.
+- **Agent:** runs a demand watch and explains it.
+- **Stock**
+- **History:** append-only.
 
-### Tests
+Toggle **Use live weather** in the sidebar to pull the real forecast from Open-Meteo (free, no key). If it can't be
+reached, the app falls back to the simulated forecast and says which source it used.
 
-```bash
-python -m pytest -q
-```
-
-30 tests, including every "must pass" test from the PRD:
-
-- The worked example returns a need of 80 and safe quantities of 10 and 188.
-- No approval takes a donor below its floor, including two approvals at once.
-- Nothing can be dispatched without both approvals.
-- A user from another facility cannot approve.
-- Repeating a receipt does not add stock again.
-- Expired, recalled and blocked (controlled / temperature-sensitive) batches never appear as offers.
-- A looser disposal route than the rules allow is rejected.
-- Instructions typed into a note cannot make the agent approve or move stock.
-- A headless run of the whole demo script through the Streamlit app.
-
-### Impact simulation
+### Tests and impact simulation
 
 ```bash
-python scripts/impact_simulation.py   # writes docs/impact_results.md
+python -m pytest -q                  # 13 tests, incl. a headless run of the app
+python scripts/impact_simulation.py  # writes docs/impact_results.md
 ```
 
-## Calculations (proposed defaults; a pharmacist should confirm them)
+**Simulation results** (invented data, assumes the rules are right):
 
-| Value | Rule |
-|---|---|
-| Usable stock | On hand, excluding expired, recalled and quarantined batches |
-| Available stock | Usable − reserved |
-| Daily forecast | Average daily dispensing over the last 28 days **excluding stockout days**, × season factor (1). Under 14 days of history → "not enough data" |
-| Days of cover | Available ÷ daily forecast |
-| Shortage warning | Days of cover < lead time (10) + safety days (4) |
-| Quantity needed | Forecast × (lead + safety) − available − confirmed incoming, ≥ 0 |
-| Safe-to-Share | Available − forecast × lead − forecast × safety days, ≥ 0. Incoming stock never raises it; no forecast → never offered |
-| Expiry excess | Earliest-expiring batch used first; quantity not expected to be used before expiry |
-| Expiry offer | ≤ excess, ≤ donor's Safe-to-Share, ≤ what the taker can use before expiry |
+| Across 3 hospitals × 9 medicines, 14 days | Without MedBridge | With MedBridge |
+|---|---|---|
+| Stockout days | 6.7 | 0.1 |
+| Patient-demand units not met | 89 | 0 |
 
-Transfer rules: BR-01 batch number, expiry, NAFDAC number, storage and packaging OK, no recall · BR-02 controlled and
-temperature-sensitive medicines blocked · BR-03 at least 30 days of shelf life · BR-04 recheck at donor approval and at
-dispatch · BR-05 a donor can always refuse · BR-06 both approvals from named people at the two facilities.
+Kano's alerts depend on an emergency delivery, because the Harmattan and cholera signals were already inside the
+resupply window. See [docs/impact_results.md](docs/impact_results.md).
 
-## Architecture
-
-One Python application with clear modules, SQLite storage and a Streamlit interface.
+## How it works
 
 ```
-app.py                     Streamlit screens (calls the service functions directly - no separate API layer)
+app.py                  Streamlit screens
 medbridge/
-  access.py                sign-in (PBKDF2-hashed passwords), roles, facility limits - checked on every call
-  calc.py                  forecast, days of cover, need, Safe-to-Share, expiry excess, supply readiness
-  exchange.py              donor/taker search, transfer state machine, reservations, dispatch, receipt
-  disposition.py           routing rules, staff confirmation, handover and close
-  agent.py                 tool loop (6 tools, max 8 steps, every call logged)
-  db.py                    schema, exclusive write transactions, append-only audit triggers
-  seed.py                  invented simulated data (3 Lagos hospitals, malaria items)
+  surge.py              weather signals, news signals, demand rules, daily multipliers, stock-up alerts,
+                        live Open-Meteo fetch with simulated fallback
+  calc.py               normal demand forecast (28 days, stockout days excluded), usable/available stock
+  agent.py              demand-watch agent (rule-based), purchase drafts, acknowledge/dismiss
+  access.py             sign-in (PBKDF2-hashed passwords), roles, facility limits
+  db.py                 SQLite schema, exclusive write transactions, append-only audit triggers
+  seed.py               simulated hospitals, medicines, history, weather and news
 scripts/impact_simulation.py
 tests/
 ```
 
-Transfer states: `requested → donor_approved → accepted → dispatched → received | rejected_at_receipt`, plus
-`declined`, `cancelled`, `expired` before dispatch (which release any reserved stock). Stock refused at receipt is
-quarantined at the receiving facility.
-
-**Safety design**
-
-- Every state change runs in one exclusive SQLite transaction (`BEGIN IMMEDIATE`) and rechecks quantities inside
-  it, so stock cannot be reserved twice or go below zero. Repeating any action is a no-op.
-- History tables (`audit_events`, `transfer_events`, `stock_movements`) are append-only, enforced by database triggers.
-- Other facilities see only offers and safe quantities, not full inventories. No patient data is stored.
-- Distance is straight-line between sample coordinates, not road distance or travel time.
+| Value | Rule |
+|---|---|
+| Normal daily demand | Average daily dispensing over the last 28 days, excluding stockout days. Under 14 days of history → "not enough data" |
+| Weather signals (proposed thresholds) | Harmattan: dust ≥ 150 µg/m³ or min humidity < 25% · cold nights < 17 °C · heavy rain ≥ 20 mm · heat ≥ 37 °C |
+| News signals | Outbreak report, Harmattan advisory (used when weather data doesn't already show it), visitor surge (+% from the item) |
+| Day multiplier | 1 + sum of active uplifts for that medicine, capped at ×2.5 |
+| Expected need | Σ over lead time + safety days of normal demand × day multiplier |
+| Alert | Available + confirmed incoming < expected need |
+| Recommended order | Expected need − available − incoming |
+| Order-by date | Projected stockout day − lead time ("urgent" if already past) |
 
 ### About the agent
 
-**This build uses a rule-based coordinator, not an AI language model.** It calls the six PRD tools (`get_risks`,
-`find_donors`, `find_takers`, `create_request`, `draft_procurement`, `suggest_route`) in a fixed order and writes
-explanations from the backend numbers. It has no tool to approve, dispatch, receive, confirm disposal or change stock;
-it stops after 8 steps; user notes are stored as data and never interpreted; every tool call is logged. The same tool
-interface is ready for a language-model planner, which would gain no extra powers. Every task also works manually.
+**This build uses a rule-based coordinator, not an AI language model.** It calls four tools (`get_weather`,
+`get_news`, `compute_alerts`, `draft_procurement`) and writes explanations from the backend numbers. It can draft
+purchase requests but never sends them and never changes stock. It stops after a fixed number of steps and logs every
+call. Headlines typed by staff are treated as data, never as instructions; a test checks this. A language model could
+later read real news feeds and propose signals, but a pharmacist would still confirm them.
 
-## Not in this prototype
+## Limits and next steps
 
-Controlled or temperature-sensitive medicines · patient-level data · drug substitution, diagnosis or treatment
-advice · bartering · payments, maps or live delivery tracking · treating or processing waste (MedBridge only records
-and routes it). Waste handlers and recyclers shown are labelled placeholders; none has agreed to accept these items.
+- **Limits:**
+  - The uplift percentages are assumptions. The next step is fitting them to real dispensing history against past
+    weather and outbreak data.
+  - The news items are simulated. Real feeds would come from NCDC situation reports, NiMet advisories and state
+    ministries of health.
+- **Next steps:**
+  - Longer signal horizons, using seasonal outlooks, so alerts arrive before the resupply window.
+  - Integration with hospital pharmacy systems.
 
-## Evidence and limits
-
-Studies from South Africa, Uganda and Sierra Leone support looking at redistribution, but they do not prove MedBridge
-will work in Nigeria. Forecasting, batch tracking and redistribution tools exist; the pitch is one reviewed flow: spot
-the risk, protect the donor, find another option, and record what happens to unusable items.
-
-**Business model (hypothesis, untested):** a per-facility subscription for forecasting, exchange and records; no cut of
-drug transfers. Hospital groups and health programmes are other possible payers.
+**Business model (hypothesis, untested):** a per-facility subscription. Hospital groups, HMOs and state health
+programmes are other possible payers.
