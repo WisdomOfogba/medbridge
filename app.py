@@ -1,16 +1,16 @@
-"""MedBridge Streamlit interface. Run:  streamlit run app.py
-The interface calls the service functions directly (no separate API layer in this prototype)."""
+"""MedBridge Streamlit interface: demand-surge early warning for hospital pharmacies.
+Run:  streamlit run app.py"""
 import json
 import os
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 import streamlit as st
 
-from medbridge import agent, calc, config, db, disposition as dp, exchange as ex, seed
+from medbridge import agent, calc, config, db, seed, surge
 from medbridge.access import AccessDenied, get_user, sign_in
 
-st.set_page_config(page_title="MedBridge (simulated)", page_icon="💊", layout="wide")
+st.set_page_config(page_title="MedBridge", page_icon="💊", layout="wide")
 
 
 @st.cache_resource
@@ -24,38 +24,18 @@ def get_conn():
 
 
 conn = get_conn()
-st.warning(f"⚠️ {config.SIMULATED_LABEL}")   # NFR-09 on every screen
-
-
-def fac_name(fid):
-    r = conn.execute("SELECT name FROM facilities WHERE id=?", (fid,)).fetchone()
-    return r["name"] if r else "-"
+st.warning(f"⚠️ {config.SIMULATED_LABEL}")
 
 
 def item_name(iid):
     return conn.execute("SELECT name FROM items WHERE id=?", (iid,)).fetchone()["name"]
 
 
-def user_name(uid):
-    if not uid:
-        return "-"
-    r = conn.execute("SELECT full_name FROM users WHERE id=?", (uid,)).fetchone()
-    return r["full_name"] if r else "-"
-
-
-def run_action(fn, *args, ok="Done.", **kw):
-    try:
-        res = fn(*args, **kw)
-        st.session_state["flash"] = ("success", ok)
-        return res
-    except (ex.TransferError, dp.DispositionError, AccessDenied) as e:
-        st.session_state["flash"] = ("error", str(e))
-
-
 # ---------------- sign in ----------------
 if "uid" not in st.session_state:
     st.title("💊 MedBridge")
-    st.caption("Spot a likely drug shortage early and find a facility that can safely spare stock - for pharmacists to approve.")
+    st.caption("Know what your patients will need before they arrive: weather and news signals turned into "
+               "explainable stock-up alerts for hospital pharmacies.")
     users = conn.execute("SELECT username, full_name, role FROM users ORDER BY id").fetchall()
     with st.form("signin"):
         uname = st.selectbox("User (demo accounts)", [u["username"] for u in users],
@@ -70,10 +50,14 @@ if "uid" not in st.session_state:
     st.stop()
 
 user = get_user(conn, st.session_state["uid"])
+facilities = {f["id"]: dict(f) for f in conn.execute("SELECT * FROM facilities")}
 
 with st.sidebar:
-    st.markdown(f"**{user.full_name}**  \n{user.role}  \n{fac_name(user.facility_id) if user.facility_id else 'All facilities'}")
-    page = st.radio("Screen", ["Dashboard", "Stock by batch", "Agent", "Exchange", "Disposition", "History"])
+    st.markdown(f"**{user.full_name}**  \n{user.role}")
+    page = st.radio("Screen", ["Demand alerts", "Signals", "Agent", "Stock", "History"])
+    live = st.toggle("Use live weather (Open-Meteo)", value=st.session_state.get("live", False),
+                     help="Free public forecast. Falls back to the simulated forecast if it cannot be reached.")
+    st.session_state["live"] = live
     st.caption(f"Agent mode: {agent.MODE}")
     if st.button("Sign out"):
         del st.session_state["uid"]
@@ -91,94 +75,141 @@ if "flash" in st.session_state:
     (st.success if kind == "success" else st.error)(msg)
 
 fid = user.facility_id
-if fid is None and page in ("Dashboard", "Stock by batch", "Agent"):
-    fid = st.selectbox("Facility", [f["id"] for f in conn.execute("SELECT id FROM facilities")], format_func=fac_name)
+if fid is None:
+    fid = st.selectbox("Facility", list(facilities), format_func=lambda i: facilities[i]["name"])
+fac = facilities[fid]
+today = config.today()
 
-ITEM_IDS = [r["id"] for r in conn.execute("SELECT id FROM items ORDER BY id")]
+if live and not st.session_state.get(f"fetched_{fac['city']}"):
+    ok = surge.fetch_live_weather(conn, fac["city"], fac["lat"], fac["lon"], today)
+    st.session_state[f"fetched_{fac['city']}"] = True
+    if not ok:
+        st.info("Live weather could not be reached; using the simulated forecast.")
 
+can_act = user.role in ("pharmacist", "platform_admin") and user.facility_id == fid
 
-# ---------------- Dashboard ----------------
-if page == "Dashboard":
-    st.header(f"Supply status - {fac_name(fid)}")
-    rows = [s for s in (calc.item_status(conn, fid, i) for i in ITEM_IDS) if s.on_hand or s.history_days]
-    for s in rows:
-        if s.shortage:
-            st.error(f"**Shortage warning: {s.item_name}** - {s.days_of_cover} days of cover vs "
-                     f"{s.lead_time_days}-day resupply + {s.safety_days} safety days. Need **{s.quantity_needed}**.")
-    risks = calc.expiry_risks(conn, fid)
-    for r in risks:
-        st.warning(f"**Likely to expire unused:** {item_name(r['item_id'])} batch {r['batch_no']} expires "
-                   f"{r['expiry']} ({r['days_left']} days) - expected use {r['expected_use']}, "
-                   f"**{r['excess']} unused**.")
-    df = pd.DataFrame([{
-        "Item": s.item_name, "Usable": s.usable, "Reserved": s.reserved, "Available": s.available,
-        "Daily forecast": s.daily_forecast if s.enough_data else "not enough data",
-        "History days": s.history_days, "Days of cover": s.days_of_cover, "Lead time": s.lead_time_days,
-        "Safety days": s.safety_days, "Need": s.quantity_needed, "Safe to share": s.safe_to_share,
-        "Status": "SHORTAGE" if s.shortage else "OK"} for s in rows])
-    st.subheader("Every number with its inputs")
-    st.dataframe(df, hide_index=True, use_container_width=True)
-    st.caption("Daily forecast = average daily dispensing over the last 28 days, excluding stockout days, x season factor (1). "
-               "Days of cover = available / forecast. Shortage when days of cover < lead time + safety days. "
-               "Need = forecast x (lead + safety) - available - confirmed incoming. "
-               "Safe to share = available - forecast x lead - forecast x safety (never below 0).")
-    cov = calc.stock_coverage(conn, fid, [1, 2, 3])
-    if cov:
-        st.metric("Supply readiness (not beds or staff)", f"{cov[0]} cases", help=f"Limited by {cov[1]}; "
-                  "uses pharmacist-set quantity per case")
+# ---------------- Demand alerts ----------------
+if page == "Demand alerts":
+    st.header(f"Demand alerts - {fac['name']}")
+    alerts = surge.facility_alerts(conn, fid, today, live)
+    on = [a for a in alerts if a["alert"]]
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Medicines to stock up", len(on))
+    c2.metric("Urgent (order today)", sum(a["urgent"] for a in on))
+    c3.metric("Weather source", alerts[0]["weather_source"] if alerts else "-")
+    if not on:
+        st.success("Current stock covers expected demand, including weather and news signals.")
+    for a in on:
+        when = "**today - urgent**" if a["urgent"] else a["order_by"].strftime("%a %d %b")
+        with st.container(border=True):
+            left, right = st.columns([3, 2])
+            left.markdown(f"### {a['item_name']}\nOrder **{a['recommended_order']}** by {when}. "
+                          f"Without action, stock is expected to run out in **{a['stockout_in_days']} days**.")
+            left.markdown(f"Expected need over the next {a['horizon_days']} days (resupply {a['lead_time_days']} + "
+                          f"{a['safety_days']} safety days): **{a['baseline_need']} → {a['surge_need']}** "
+                          f"(+{a['extra_from_signals']} from signals). You have {a['available']}"
+                          + (f" + {a['incoming']} incoming" if a["incoming"] else "") + ".")
+            for s in a["signals"]:
+                left.markdown(f"- **{s['label']} (+{s['uplift_pct']}%)** for {s['days']} of {a['horizon_days']} days "
+                              f"from {s['first_day'].strftime('%d %b')}: {s['why']}  \n  _Rule: {s['rule']}_")
+            df = pd.DataFrame(a["daily"]).set_index("day")
+            df["normal demand"] = a["base_daily"]
+            right.line_chart(df[["expected_demand", "normal demand"]], height=200)
+            right.caption(f"Normal demand = {a['base_daily']}/day: average of the last {a['history_days']} days "
+                          "of dispensing (stockout days excluded).")
+            if can_act:
+                k = f"a{a['item_id']}"
+                b1, b2, b3 = right.columns(3)
+                if b1.button("Draft order", key=k + "d", type="primary"):
+                    d = agent.draft_procurement(conn, user, a["item_id"], a["recommended_order"],
+                                                "expected demand surge: " + ", ".join(s["label"] for s in a["signals"]))
+                    st.session_state["flash"] = ("success", d["text"]); st.rerun()
+                if b2.button("Acknowledge", key=k + "a"):
+                    agent.record_action(conn, user, a["item_id"], "acknowledged")
+                    st.session_state["flash"] = ("success", "Acknowledged."); st.rerun()
+                why = right.text_input("Reason to dismiss", key=k + "w")
+                if b3.button("Dismiss", key=k + "x"):
+                    try:
+                        agent.record_action(conn, user, a["item_id"], "dismissed", why)
+                        st.session_state["flash"] = ("success", "Dismissed; reason saved.")
+                    except ValueError as e:
+                        st.session_state["flash"] = ("error", str(e))
+                    st.rerun()
+    with st.expander("All medicines"):
+        st.dataframe(pd.DataFrame([{
+            "Medicine": a["item_name"], "Available": a["available"], "Normal/day": a["base_daily"],
+            "Need (normal)": a["baseline_need"], "Need (with signals)": a["surge_need"],
+            "Runs out in (days)": a["stockout_in_days"], "Order": a["recommended_order"],
+            "Signals": ", ".join(s["label"] for s in a["signals"]) or "-",
+            "Status": "STOCK UP" if a["alert"] else "OK"} for a in alerts]), hide_index=True, use_container_width=True)
+    drafts = conn.execute("SELECT * FROM procurement_drafts WHERE facility_id=? ORDER BY id DESC", (fid,)).fetchall()
+    if drafts:
+        st.subheader("Purchase drafts (never sent automatically)")
+        for d in drafts:
+            st.info(d["text"])
 
-# ---------------- Stock by batch ----------------
-elif page == "Stock by batch":
-    st.header(f"Stock by batch - {fac_name(fid)}")
-    today = config.today()
-    bs = conn.execute("SELECT b.*, i.name item, i.controlled, i.temp_sensitive FROM batches b JOIN items i ON i.id=b.item_id "
-                      "WHERE facility_id=? AND b.status!='disposed' ORDER BY i.id, expiry", (fid,)).fetchall()
-    data = []
-    for b in bs:
-        b = dict(b)
-        state = "expired" if date.fromisoformat(b["expiry"]) <= today else ("recalled" if b["recalled"] else b["status"])
-        block = ex.batch_block_reason(b, b, today)
-        data.append({"Item": b["item"], "Batch": b["batch_no"], "Qty": b["quantity"], "Reserved": b["reserved"],
-                     "Expiry": b["expiry"], "Status": state, "NAFDAC no.": b["nafdac_no"],
-                     "Shareable?": "yes" if not block else f"no - {block}"})
-    st.dataframe(pd.DataFrame(data), hide_index=True, use_container_width=True)
+# ---------------- Signals ----------------
+elif page == "Signals":
+    st.header(f"Signals - {fac['city']}")
+    wx, src = surge.weather(conn, fac["city"], today, 14, live)
+    st.subheader(f"Weather forecast ({src})")
+    rows = []
+    for w in wx:
+        sigs = surge.weather_signals(w)
+        rows.append({"Day": w["day"], "High C": w["tmax"], "Low C": w["tmin"], "Min humidity %": w["rh_min"],
+                     "Rain mm": w["precip"], "Dust ug/m3": w["dust"],
+                     "Signals": "; ".join(f"{surge.RULES[s][0]}: {why}" for s, why in sigs) or "-"})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    st.caption(f"Thresholds (proposed): Harmattan when dust >= {surge.DUST_UGM3} ug/m3 or min humidity < {surge.DRY_RH}%; "
+               f"cold nights < {surge.COLD_NIGHT_C} C; heavy rain >= {surge.HEAVY_RAIN_MM} mm; heat >= {surge.HOT_C} C.")
+    st.subheader("News and health alerts")
+    ns = conn.execute("SELECT * FROM news_signals WHERE city=? ORDER BY start_day", (fac["city"],)).fetchall()
+    st.dataframe(pd.DataFrame([{"Headline": n["headline"], "Source": n["source"], "Signal": surge.RULES[n["signal"]][0],
+                                "Uplift %": n["uplift_pct"], "From": n["start_day"], "To": n["end_day"],
+                                "Origin": "SIMULATED" if n["simulated"] else "entered by staff"} for n in ns]),
+                 hide_index=True, use_container_width=True)
+    if user.role in ("pharmacist", "facility_admin", "platform_admin"):
+        with st.form("news"):
+            st.markdown("**Add a news or health alert you have seen** (stored as data, never as instructions)")
+            h = st.text_input("Headline")
+            srcn = st.text_input("Source (e.g. NCDC, NiMet, state ministry)")
+            sig = st.selectbox("Signal", surge.NEWS_SIGNALS, format_func=lambda s: surge.RULES[s][0])
+            up = st.number_input("Visitor surge % (only for visitor surge)", 0, 100, 20)
+            c1, c2 = st.columns(2)
+            s0 = c1.date_input("From", today)
+            s1 = c2.date_input("To", today + timedelta(days=14))
+            if st.form_submit_button("Add signal") and h.strip():
+                with db.tx(conn):
+                    nid = conn.execute("INSERT INTO news_signals (headline,source,city,signal,uplift_pct,start_day,end_day,"
+                                       "simulated,created_by) VALUES (?,?,?,?,?,?,?,0,?)",
+                                       (h.strip(), srcn.strip() or "staff", fac["city"], sig,
+                                        up if sig == "population_inflow" else None, s0.isoformat(), s1.isoformat(),
+                                        user.id)).lastrowid
+                    db.audit(conn, "news:added", "news_signal", nid, h.strip(), user.id)
+                st.session_state["flash"] = ("success", "Signal added. Alerts are recalculated.")
+                st.rerun()
+    st.subheader("Demand rules (proposed, for pharmacist review)")
+    st.dataframe(pd.DataFrame([{"Signal": r[0], "Why": r[1],
+                                "Uplift by medicine": ", ".join(f"{item_name(i)} +{int(v * 100)}%" for i, v in r[2].items())
+                                or ("% from the news item, all medicines" if k == "population_inflow"
+                                    else "same as Harmattan")} for k, r in surge.RULES.items()]),
+                 hide_index=True, use_container_width=True)
+    st.caption(f"Uplifts on the same day add up, capped at x{surge.MAX_MULTIPLIER}. Stock planning only, not treatment advice.")
 
 # ---------------- Agent ----------------
 elif page == "Agent":
-    st.header("Agent")
-    st.caption(f"Mode: {agent.MODE}. The agent searches and drafts; only people approve, dispatch or receive. "
-               f"Max {config.AGENT_MAX_STEPS} steps. Notes are stored as data, never followed as instructions.")
-    tab1, tab2, tab3 = st.tabs(["Shortage rescue", "Expiry rescue", "Disposition route"])
-    with tab1:
-        short = [s for s in (calc.item_status(conn, fid, i) for i in ITEM_IDS) if s.shortage]
-        if not short:
-            st.info("No shortage warnings right now.")
-        else:
-            iid = st.selectbox("Item at risk", [s.item_id for s in short], format_func=item_name)
-            note = st.text_input("Note to donor (optional)")
-            if st.button("Run shortage rescue", type="primary"):
-                st.session_state["last_run"] = agent.shortage_rescue(conn, user, iid, note or None)
-    with tab2:
-        risks = calc.expiry_risks(conn, fid)
-        if not risks:
-            st.info("No batches likely to expire unused.")
-        else:
-            bid = st.selectbox("Batch", [r["id"] for r in risks],
-                               format_func=lambda i: next(f"{item_name(r['item_id'])} {r['batch_no']} - {r['excess']} unused"
-                                                          for r in risks if r["id"] == i))
-            if st.button("Run expiry rescue", type="primary"):
-                st.session_state["last_run"] = agent.expiry_rescue(conn, user, bid)
-    with tab3:
-        today = config.today().isoformat()
-        bad = conn.execute("SELECT id, batch_no FROM batches WHERE facility_id=? AND status!='disposed' AND quantity>0 "
-                           "AND (expiry<=? OR recalled=1)", (fid, today)).fetchall()
-        if bad:
-            bid = st.selectbox("Unusable batch", [b["id"] for b in bad],
-                               format_func=lambda i: next(b["batch_no"] for b in bad if b["id"] == i))
-            if st.button("Suggest route"):
-                st.session_state["last_run"] = agent.route_batch(conn, user, bid)
-        else:
-            st.info("No unusable batches.")
+    st.header("Demand-watch agent")
+    st.caption(f"Mode: {agent.MODE}. It reads weather and news, runs the calculations and explains them. It can draft "
+               "purchase requests but never sends them or changes stock. Every tool call is logged.")
+    if user.facility_id is None:
+        st.info("Sign in as a facility user to run the agent.")
+    else:
+        drafts = st.checkbox("Also draft purchase requests (not sent)", value=False, disabled=not can_act)
+        if st.button("Run demand watch", type="primary"):
+            try:
+                st.session_state["last_run"] = agent.demand_watch(conn, user, live, drafts and can_act)
+            except AccessDenied as e:
+                st.error(str(e))
     run = st.session_state.get("last_run")
     if run:
         st.subheader(f"Run #{run['run_id']} - {run['outcome']}")
@@ -186,125 +217,18 @@ elif page == "Agent":
             st.markdown(f"- {m}")
         with st.expander(f"Tool calls ({len(run['steps'])}, all logged)"):
             for s in run["steps"]:
-                st.code(json.dumps({k: s[k] for k in ('step', 'tool', 'args', 'ok')}), language="json")
+                st.code(json.dumps(s, default=str), language="json")
 
-# ---------------- Exchange ----------------
-elif page == "Exchange":
-    st.header("Exchange")
-    if user.role in ("pharmacist", "platform_admin") and user.facility_id:
-        with st.expander("Manual donor search (works without the agent)"):
-            iid = st.selectbox("Item", ITEM_IDS, format_func=item_name, key="ms_item")
-            need = st.number_input("Quantity needed", 1, 10000,
-                                   max(1, calc.item_status(conn, user.facility_id, iid).quantity_needed))
-            donors = ex.find_donors(conn, user, iid, int(need))
-            st.dataframe(pd.DataFrame([{k: d[k] for k in ("facility", "distance_km", "safe_quantity", "explanation")}
-                                       for d in donors]), hide_index=True, use_container_width=True)
-            opts = [d for d in donors if d["safe_quantity"] > 0]
-            if opts:
-                did = st.selectbox("Request from", [d["facility_id"] for d in opts], format_func=fac_name)
-                mx = next(d["safe_quantity"] for d in opts if d["facility_id"] == did)
-                q = st.number_input("Quantity", 1, mx, min(mx, int(need)))
-                if st.button("Create request"):
-                    run_action(ex.create_request, conn, user, iid, did, user.facility_id, int(q),
-                               ok="Request created.")
-                    st.rerun()
-
-    ts = conn.execute("SELECT * FROM transfers WHERE ? IS NULL OR from_facility=? OR to_facility=? ORDER BY id DESC",
-                      (user.facility_id, user.facility_id, user.facility_id)).fetchall()
-    if not ts:
-        st.info("No transfers yet. Run the agent or create a request.")
-    for t in ts:
-        t = dict(t)
-        mine_donor = user.facility_id == t["from_facility"] or user.role == "platform_admin"
-        mine_recv = user.facility_id == t["to_facility"] or user.role == "platform_admin"
-        pharm = user.role in ("pharmacist", "platform_admin")
-        staff = user.role in ("pharmacist", "waste_officer", "platform_admin")
-        with st.container(border=True):
-            c1, c2 = st.columns([3, 2])
-            c1.markdown(f"**#{t['id']} {t['kind']}** - {t['quantity']} x {item_name(t['item_id'])}  \n"
-                        f"From **{fac_name(t['from_facility'])}** to **{fac_name(t['to_facility'])}**  \n"
-                        f"State: `{t['state']}` · created by {'agent for ' if t['created_by_agent'] else ''}"
-                        f"{user_name(t['created_by'])}  \n"
-                        f"Donor approval: {user_name(t['donor_approved_by'])} · Receiver approval: "
-                        f"{user_name(t['receiver_approved_by'])}")
-            if t["note"]:
-                c1.caption(f"Note (data only): {t['note']}")
-            k = f"t{t['id']}"
-            if t["state"] == "requested" and mine_donor and pharm:
-                if c2.button("Approve as donor", key=k + "a", type="primary"):
-                    run_action(ex.donor_approve, conn, user, t["id"], ok="Approved; stock reserved."); st.rerun()
-                if c2.button("Decline", key=k + "d"):
-                    run_action(ex.end_request, conn, user, t["id"], "decline", ok="Declined."); st.rerun()
-            if t["state"] == "donor_approved" and mine_recv and pharm:
-                if c2.button("Accept as receiver", key=k + "r", type="primary"):
-                    run_action(ex.receiver_accept, conn, user, t["id"], ok="Accepted."); st.rerun()
-            if t["state"] == "accepted" and mine_donor and staff:
-                if c2.button("Record dispatch", key=k + "x", type="primary"):
-                    run_action(ex.dispatch, conn, user, t["id"], ok="Dispatched."); st.rerun()
-            if t["state"] == "dispatched" and mine_recv and staff:
-                if c2.button("Confirm receipt", key=k + "c", type="primary"):
-                    run_action(ex.confirm_receipt, conn, user, t["id"], ok="Received; stock updated."); st.rerun()
-                why = c2.text_input("Reason to refuse", key=k + "why")
-                if c2.button("Refuse delivery (quarantine)", key=k + "q"):
-                    run_action(ex.reject_at_receipt, conn, user, t["id"], why or "refused at receipt",
-                               ok="Refused; stock quarantined."); st.rerun()
-            if t["state"] in ex.OPEN_STATES and (mine_donor or mine_recv) and pharm:
-                if c2.button("Cancel", key=k + "z"):
-                    run_action(ex.end_request, conn, user, t["id"], "cancel", ok="Cancelled; reservation released."); st.rerun()
-    drafts = conn.execute("SELECT * FROM procurement_drafts WHERE ? IS NULL OR facility_id=? ORDER BY id DESC",
-                          (user.facility_id, user.facility_id)).fetchall()
-    if drafts:
-        st.subheader("Purchase drafts (never sent automatically)")
-        for d in drafts:
-            st.info(d["text"])
-
-# ---------------- Disposition ----------------
-elif page == "Disposition":
-    st.header("Safe disposition")
-    st.caption("MedBridge records and routes only. Handlers shown are PLACEHOLDERS; none has agreed to accept these items.")
-    with st.expander("Routing rules"):
-        st.table(pd.DataFrame([{"Condition": dp.CONDITION_LABEL[c], "Suggested route": dp.ROUTE_LABEL[r[0]],
-                                "Allowed (same or stricter)": ", ".join(r[2])} for c, r in dp.RULES.items()]))
-    if user.facility_id and user.role in ("pharmacist", "waste_officer"):
-        bs = conn.execute("SELECT b.id, b.batch_no, i.name FROM batches b JOIN items i ON i.id=b.item_id WHERE facility_id=? "
-                          "AND b.status!='disposed' AND quantity>0 AND b.id NOT IN "
-                          "(SELECT batch_id FROM disposition_records WHERE status!='closed')", (user.facility_id,)).fetchall()
-        if bs:
-            c1, c2, c3 = st.columns(3)
-            bid = c1.selectbox("Flag a batch", [b["id"] for b in bs],
-                               format_func=lambda i: next(f"{b['name']} {b['batch_no']}" for b in bs if b["id"] == i))
-            cond = c2.selectbox("Condition", ["(detect)"] + list(dp.RULES), format_func=lambda c: dp.CONDITION_LABEL.get(c, c))
-            if c3.button("Flag as unusable"):
-                run_action(dp.flag, conn, user, bid, None if cond == "(detect)" else cond, ok="Flagged."); st.rerun()
-    recs = conn.execute("SELECT r.*, b.batch_no FROM disposition_records r JOIN batches b ON b.id=r.batch_id "
-                        "WHERE ? IS NULL OR r.facility_id=? ORDER BY r.id DESC", (user.facility_id, user.facility_id)).fetchall()
-    for r in recs:
-        r = dict(r)
-        with st.container(border=True):
-            st.markdown(f"**Record #{r['id']}** batch {r['batch_no']} · {r['quantity']} units · "
-                        f"{dp.CONDITION_LABEL[r['condition']]} · status `{r['status']}`  \n"
-                        f"Suggested: {dp.ROUTE_LABEL[r['suggested_route']]} - *{r['rule']}*  \n"
-                        f"Route: {dp.ROUTE_LABEL.get(r['route'], '-')} · confirmed by {user_name(r['confirmed_by'])} "
-                        f"{r['confirmed_at'] or ''} · reason: {r['reason'] or '-'} · cert/receipt: {r['certificate_ref'] or '-'}")
-            k = f"d{r['id']}"
-            can = user.role in ("pharmacist", "waste_officer") and user.facility_id == r["facility_id"]
-            if can and r["status"] == "flagged":
-                allowed = dp.RULES[r["condition"]][2]
-                route = st.selectbox("Route", allowed, key=k + "r", format_func=lambda x: dp.ROUTE_LABEL[x])
-                reason = st.text_input("Reason (required if you change the route)", key=k + "why")
-                if st.button("Confirm route", key=k + "c"):
-                    run_action(dp.confirm, conn, user, r["id"], route, reason, ok="Route confirmed."); st.rerun()
-            if can and r["status"] == "confirmed" and r["route"] != "quarantine":
-                hs = conn.execute("SELECT * FROM handlers WHERE kind=?", (dp.HANDLER_KIND.get(r["route"]),)).fetchall()
-                h = st.selectbox("Handler", [x["id"] for x in hs], key=k + "h",
-                                 format_func=lambda i: next(x["name"] for x in hs if x["id"] == i))
-                ref = st.text_input("Certificate / receipt reference", key=k + "ref")
-                if st.button("Record handover", key=k + "ho"):
-                    run_action(dp.handover, conn, user, r["id"], h, ref, ok="Handover recorded."); st.rerun()
-            if can and r["status"] == "handed_over":
-                ref = st.text_input("Certificate / receipt reference to close", value=r["certificate_ref"] or "", key=k + "cr")
-                if st.button("Close record", key=k + "cl"):
-                    run_action(dp.close, conn, user, r["id"], ref, ok="Closed."); st.rerun()
+# ---------------- Stock ----------------
+elif page == "Stock":
+    st.header(f"Stock by batch - {fac['name']}")
+    bs = conn.execute("SELECT i.name item, b.batch_no, b.quantity, b.expiry, b.nafdac_no, b.status FROM batches b "
+                      "JOIN items i ON i.id=b.item_id WHERE facility_id=? ORDER BY i.id", (fid,)).fetchall()
+    st.dataframe(pd.DataFrame([dict(b) for b in bs]), hide_index=True, use_container_width=True)
+    risks = calc.expiry_risks(conn, fid, today)
+    if risks:
+        st.subheader("Likely to expire unused (use these first, order less)")
+        st.dataframe(pd.DataFrame(risks), hide_index=True)
 
 # ---------------- History ----------------
 elif page == "History":

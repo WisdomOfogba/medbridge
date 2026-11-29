@@ -1,19 +1,14 @@
-"""Agent: a tool loop that searches and coordinates. Only people approve a movement of stock.
+"""Demand-watch agent: reads weather and news signals, runs the surge calculation and explains it.
+It can draft a purchase request, but it never sends one and never changes stock. People decide.
 
-This build uses a RULE-BASED coordinator (no language model): it calls the same six tools an LLM
-agent would, in a fixed order, and writes plain-language explanations from the backend numbers.
-
-Hard limits (PRD section 3):
-  - Tools: get_risks, find_donors, find_takers, create_request, draft_procurement, suggest_route.
-  - No tool can approve, dispatch, receive, confirm disposal or change stock quantities.
-  - Stops after AGENT_MAX_STEPS tool calls.
-  - Text typed by users is stored as data and never parsed as instructions.
-  - Every tool call is logged (agent_runs + audit_events). Every task also works manually.
+This build uses a RULE-BASED coordinator (no language model): it calls the tools below in a fixed
+order and writes plain-language explanations from the backend numbers. Max steps, every call logged,
+and text typed by users (e.g. news headlines) is treated as data, never as instructions.
 """
 import json
 
-from . import calc, config, db, disposition, exchange
-from .access import User
+from . import config, db, surge
+from .access import User, require
 
 MODE = "rule-based coordinator (no AI language model connected)"
 
@@ -22,163 +17,112 @@ class StepLimit(Exception):
     pass
 
 
+def draft_procurement(conn, user: User, item_id: int, quantity: int, reason: str, by_agent=False) -> dict:
+    """Drafts a purchase request. It is never sent automatically."""
+    require(user, {"pharmacist", "platform_admin"}, user.facility_id)
+    item = conn.execute("SELECT name, unit FROM items WHERE id=?", (item_id,)).fetchone()
+    fac = conn.execute("SELECT name FROM facilities WHERE id=?", (user.facility_id,)).fetchone()
+    text = (f"DRAFT - NOT SENT. Purchase request from {fac['name']}: {quantity} x {item['name']} ({item['unit']}). "
+            f"Reason: {reason} (Simulated data.)")
+    with db.tx(conn):
+        pid = conn.execute("INSERT INTO procurement_drafts (facility_id,item_id,shortfall,text,created_by) VALUES (?,?,?,?,?)",
+                           (user.facility_id, item_id, quantity, text, user.id)).lastrowid
+        conn.execute("INSERT INTO alert_actions (facility_id,item_id,action,reason,user_id) VALUES (?,?,?,?,?)",
+                     (user.facility_id, item_id, "drafted_order", f"{quantity} units", user.id))
+        db.audit(conn, "procurement:drafted", "procurement_draft", pid, text, user.id, "agent" if by_agent else "user")
+    return {"id": pid, "text": text, "sent": False}
+
+
+def record_action(conn, user: User, item_id: int, action: str, reason: str = ""):
+    require(user, {"pharmacist", "platform_admin"}, user.facility_id)
+    if action == "dismissed" and not reason.strip():
+        raise ValueError("A reason is required to dismiss an alert.")
+    with db.tx(conn):
+        conn.execute("INSERT INTO alert_actions (facility_id,item_id,action,reason,user_id) VALUES (?,?,?,?,?)",
+                     (user.facility_id, item_id, action, reason, user.id))
+        db.audit(conn, f"alert:{action}", "item", item_id, reason, user.id)
+
+
 class Agent:
-    TOOLS = ("get_risks", "find_donors", "find_takers", "create_request", "draft_procurement", "suggest_route")
+    TOOLS = ("get_weather", "get_news", "compute_alerts", "draft_procurement")
 
-    def __init__(self, conn, user: User, goal: str, note: str | None = None):
-        self.conn, self.user, self.goal = conn, user, goal
-        self.note = note           # DATA ONLY: attached to requests verbatim, never interpreted
-        self.steps: list[dict] = []
-        self.messages: list[str] = []
+    def __init__(self, conn, user: User, goal: str, live=False):
+        self.conn, self.user, self.goal, self.live = conn, user, goal, live
+        self.steps, self.messages = [], []
 
-    # --- the only things the agent can do ---
-    def call(self, tool: str, **args):
+    def call(self, tool, **args):
         if tool not in self.TOOLS:
             raise PermissionError(f"Agent has no tool '{tool}'.")
         if len(self.steps) >= config.AGENT_MAX_STEPS:
             raise StepLimit(f"Stopped after {config.AGENT_MAX_STEPS} steps.")
-        fn = getattr(self, "_t_" + tool)
-        try:
-            result, ok = fn(**args), True
-        except Exception as e:          # tool errors are reported, not hidden
-            result, ok = {"error": str(e)}, False
-        self.steps.append({"step": len(self.steps) + 1, "tool": tool, "args": args, "ok": ok,
-                           "result": _summarise(result)})
+        result = getattr(self, "_t_" + tool)(**args)
+        self.steps.append({"step": len(self.steps) + 1, "tool": tool, "args": args})
         with db.tx(self.conn):
             db.audit(self.conn, f"agent:{tool}", None, None, json.dumps(args, default=str), self.user.id, "agent")
-        if not ok:
-            raise RuntimeError(result["error"])
         return result
 
-    def _t_get_risks(self):
-        fid = self.user.facility_id
-        items = [r["item_id"] for r in self.conn.execute("SELECT DISTINCT item_id FROM batches WHERE facility_id=?", (fid,))]
-        shortages = [s.as_dict() for s in (calc.item_status(self.conn, fid, i) for i in items) if s.shortage]
-        return {"shortages": shortages, "expiring": calc.expiry_risks(self.conn, fid)}
+    def _fac(self):
+        return dict(self.conn.execute("SELECT * FROM facilities WHERE id=?", (self.user.facility_id,)).fetchone())
 
-    def _t_find_donors(self, item_id, need):
-        return exchange.find_donors(self.conn, self.user, item_id, need)
+    def _t_get_weather(self):
+        f = self._fac()
+        if self.live:
+            surge.fetch_live_weather(self.conn, f["city"], f["lat"], f["lon"], config.today())
+        return surge.weather(self.conn, f["city"], config.today(), 14, self.live)
 
-    def _t_find_takers(self, batch_id):
-        return exchange.find_takers(self.conn, self.user, batch_id)
+    def _t_get_news(self):
+        return surge.news(self.conn, self._fac()["city"], config.today())
 
-    def _t_create_request(self, item_id, from_facility, to_facility, quantity, kind="shortage"):
-        return exchange.create_request(self.conn, self.user, item_id, from_facility, to_facility, quantity,
-                                       kind=kind, note=self.note, by_agent=True)
+    def _t_compute_alerts(self):
+        return surge.facility_alerts(self.conn, self.user.facility_id, config.today(), self.live)
 
-    def _t_draft_procurement(self, item_id, shortfall):
-        return exchange.draft_procurement(self.conn, self.user, item_id, shortfall, by_agent=True)
+    def _t_draft_procurement(self, item_id, quantity, reason):
+        return draft_procurement(self.conn, self.user, item_id, quantity, reason, by_agent=True)
 
-    def _t_suggest_route(self, batch_id):
-        return disposition.suggest_route(self.conn, batch_id)
-
-    def say(self, text):
-        self.messages.append(text)
-
-    def finish(self, outcome: str):
+    def finish(self, outcome):
         with db.tx(self.conn):
             rid = self.conn.execute(
                 "INSERT INTO agent_runs (user_id,facility_id,goal,steps_json,outcome) VALUES (?,?,?,?,?)",
                 (self.user.id, self.user.facility_id, self.goal, json.dumps(self.steps, default=str), outcome)).lastrowid
-        return {"run_id": rid, "mode": MODE, "goal": self.goal, "messages": self.messages, "steps": self.steps,
-                "outcome": outcome}
+        return {"run_id": rid, "mode": MODE, "messages": self.messages, "steps": self.steps, "outcome": outcome}
 
 
-def _summarise(r):
-    s = json.dumps(r, default=str)
-    return r if len(s) < 4000 else s[:4000] + "..."
-
-
-def _open_incoming(conn, facility_id, item_id):
-    r = conn.execute(f"SELECT COALESCE(SUM(quantity),0) q FROM transfers WHERE to_facility=? AND item_id=? "
-                     f"AND state IN ('requested','donor_approved','accepted','dispatched')",
-                     (facility_id, item_id)).fetchone()
-    return r["q"]
-
-
-def _declined_donors(conn, facility_id, item_id):
-    return {r["from_facility"] for r in conn.execute(
-        "SELECT from_facility FROM transfers WHERE to_facility=? AND item_id=? AND state IN ('declined','expired')",
-        (facility_id, item_id))}
-
-
-def shortage_rescue(conn, user: User, item_id: int, note: str | None = None) -> dict:
-    """Warn -> search -> draft request(s) to the best donor(s) -> or draft procurement. Humans approve."""
-    a = Agent(conn, user, f"shortage rescue for item {item_id}", note)
+def demand_watch(conn, user: User, live=False, draft_orders=False) -> dict:
+    """Scan signals for the user's city and explain which medicines to stock up on, and by when."""
+    require(user, {"pharmacist", "facility_admin", "platform_admin"}, user.facility_id)
+    a = Agent(conn, user, "demand watch", live)
     try:
-        risks = a.call("get_risks")
-        st = next((s for s in risks["shortages"] if s["item_id"] == item_id), None)
-        if not st:
-            a.say("No shortage warning for this item at your facility. Nothing to do.")
-            return a.finish("no_shortage")
-        pending = _open_incoming(conn, user.facility_id, item_id)
-        need = st["quantity_needed"] - pending
-        a.say(f"Warning: {st['item_name']} - {st['available']} available, forecast {st['daily_forecast']}/day "
-              f"({st['history_days']} days of history, stockout days excluded) = {st['days_of_cover']} days of cover, "
-              f"against a {st['lead_time_days']}-day resupply + {st['safety_days']} safety days. "
-              f"Need = {st['daily_forecast']} x ({st['lead_time_days']}+{st['safety_days']}) - {st['available']} "
-              f"- {st['confirmed_incoming']} incoming = {st['quantity_needed']}."
-              + (f" {pending} already requested, so {max(need, 0)} still to find." if pending else ""))
-        if need <= 0:
-            a.say("Open requests already cover the need. Waiting for donor approval.")
-            return a.finish("covered_by_open_requests")
-        donors = a.call("find_donors", item_id=item_id, need=need)
-        for d in donors:
-            a.say(f"{d['facility']} ({d['distance_km']} km): {d['explanation']}")
-        plan = exchange.plan_offers(donors, need, exclude=_declined_donors(conn, user.facility_id, item_id))
-        if not plan:
-            draft = a.call("draft_procurement", item_id=item_id, shortfall=need)
-            a.say(f"No nearby facility can safely help. Drafted a purchase request (not sent): {draft['text']}")
-            return a.finish("procurement_drafted")
-        got = 0
-        for d, q in plan:
-            t = a.call("create_request", item_id=item_id, from_facility=d["facility_id"],
-                       to_facility=user.facility_id, quantity=q)
-            got += q
-            a.say(f"Drafted request #{t['id']} to {d['facility']} for {q}. It waits for their pharmacist to approve.")
-        if got < need:
-            draft = a.call("draft_procurement", item_id=item_id, shortfall=need - got)
-            a.say(f"Combined offers cover {got} of {need}. Drafted a purchase request for {need - got} (not sent).")
-            return a.finish("partial_plus_procurement")
-        return a.finish("requests_created")
+        wx, src = a.call("get_weather")
+        fac = a._fac()
+        hot = [(w["day"], surge.weather_signals(w)) for w in wx]
+        sig_days = {}
+        for _, sigs in hot:
+            for s, _why in sigs:
+                sig_days[s] = sig_days.get(s, 0) + 1
+        if sig_days:
+            a.messages.append(f"Weather ({src}) for {fac['city']}, next {len(wx)} days: " + "; ".join(
+                f"{surge.RULES[s][0]} on {n} days" for s, n in sig_days.items()) + ".")
+        else:
+            a.messages.append(f"Weather ({src}) for {fac['city']}: no demand-raising conditions in the next {len(wx)} days.")
+        for n in a.call("get_news"):
+            a.messages.append(f"News signal: \"{n['headline']}\" - {n['source']}"
+                              + (" (SIMULATED)" if n["simulated"] else " (entered by staff)") + ".")
+        alerts = [x for x in a.call("compute_alerts") if x["alert"]]
+        if not alerts:
+            a.messages.append("Current stock covers expected demand, including the signals. No action needed.")
+            return a.finish("no_alerts")
+        for x in alerts:
+            when = "today (urgent)" if x["urgent"] else x["order_by"].isoformat()
+            a.messages.append(
+                f"**{x['item_name']}**: expected need over {x['horizon_days']} days rises from {x['baseline_need']} "
+                f"to {x['surge_need']} (+{x['extra_from_signals']}) because of "
+                + ", ".join(f"{s['label']} (+{s['uplift_pct']}%)" for s in x["signals"])
+                + f". You have {x['available']}. Order {x['recommended_order']} by {when}.")
+            if draft_orders and x["recommended_order"] > 0:
+                d = a.call("draft_procurement", item_id=x["item_id"], quantity=x["recommended_order"],
+                           reason="expected demand surge: " + ", ".join(s["label"] for s in x["signals"]))
+                a.messages.append(f"Drafted purchase request #{d['id']} (not sent).")
+        return a.finish("alerts_found")
     except StepLimit as e:
-        a.say(str(e))
+        a.messages.append(str(e) + " Review the remaining alerts on the dashboard.")
         return a.finish("step_limit")
-    except Exception as e:
-        a.say(f"Agent stopped: {e}. You can continue manually on the Exchange screen.")
-        return a.finish("error")
-
-
-def expiry_rescue(conn, user: User, batch_id: int, note: str | None = None) -> dict:
-    a = Agent(conn, user, f"expiry rescue for batch {batch_id}", note)
-    try:
-        res = a.call("find_takers", batch_id=batch_id)
-        if res["blocked"]:
-            a.say(f"This batch cannot be offered: {res['blocked']}.")
-            return a.finish("blocked")
-        a.say(f"Batch expires in {res['days_left']} days; {res['excess']} units are not expected to be used before then.")
-        best = next((t for t in res["takers"] if t["offer_quantity"] > 0), None)
-        if not best:
-            a.say("No nearby facility can use it in time. Consider flagging it for disposition when it expires.")
-            return a.finish("no_taker")
-        b = conn.execute("SELECT item_id FROM batches WHERE id=?", (batch_id,)).fetchone()
-        t = a.call("create_request", item_id=b["item_id"], from_facility=user.facility_id,
-                   to_facility=best["facility_id"], quantity=best["offer_quantity"], kind="expiry")
-        a.say(f"Drafted offer #{t['id']}: {best['offer_quantity']} units to {best['facility']}. {best['explanation']}. "
-              f"You (donor) approve it, then they accept.")
-        return a.finish("offer_created")
-    except Exception as e:
-        a.say(f"Agent stopped: {e}. You can continue manually.")
-        return a.finish("error")
-
-
-def route_batch(conn, user: User, batch_id: int) -> dict:
-    a = Agent(conn, user, f"disposition route for batch {batch_id}")
-    try:
-        s = a.call("suggest_route", batch_id=batch_id)
-        a.say(f"Batch {s['batch_no']}: {s['condition']} -> suggested {disposition.ROUTE_LABEL[s['suggested_route']]}. "
-              f"Rule: {s['rule']}. A staff member must confirm.")
-        return a.finish("route_suggested")
-    except Exception as e:
-        a.say(f"Agent stopped: {e}.")
-        return a.finish("error")

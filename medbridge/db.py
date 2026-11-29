@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS facilities (
     id INTEGER PRIMARY KEY,
     code TEXT UNIQUE NOT NULL,
     name TEXT NOT NULL,
+    city TEXT NOT NULL,
     lat REAL NOT NULL,
     lon REAL NOT NULL
 );
@@ -19,7 +20,7 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT UNIQUE NOT NULL,
     full_name TEXT NOT NULL,
     password_hash TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('pharmacist','facility_admin','waste_officer','platform_admin')),
+    role TEXT NOT NULL CHECK (role IN ('pharmacist','facility_admin','platform_admin')),
     facility_id INTEGER REFERENCES facilities(id)
 );
 CREATE TABLE IF NOT EXISTS items (
@@ -62,71 +63,35 @@ CREATE TABLE IF NOT EXISTS facility_item_settings (
     qty_per_case INTEGER,
     PRIMARY KEY (facility_id, item_id)
 );
-CREATE TABLE IF NOT EXISTS stock_movements (
-    id INTEGER PRIMARY KEY,
-    batch_id INTEGER NOT NULL REFERENCES batches(id),
-    delta INTEGER NOT NULL,
-    reason TEXT NOT NULL,
-    transfer_id INTEGER,
-    user_id INTEGER,
-    at TEXT NOT NULL DEFAULT (datetime('now'))
+CREATE TABLE IF NOT EXISTS weather_daily (
+    city TEXT NOT NULL,
+    day TEXT NOT NULL,
+    tmax REAL, tmin REAL, rh_min REAL, precip REAL, dust REAL,
+    source TEXT NOT NULL,
+    fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (city, day, source)
 );
-CREATE TABLE IF NOT EXISTS transfers (
+CREATE TABLE IF NOT EXISTS news_signals (
     id INTEGER PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('shortage','expiry')),
-    item_id INTEGER NOT NULL,
-    from_facility INTEGER NOT NULL,
-    to_facility INTEGER NOT NULL,
-    quantity INTEGER NOT NULL CHECK (quantity > 0),
-    state TEXT NOT NULL,
-    note TEXT,
+    headline TEXT NOT NULL,
+    source TEXT NOT NULL,
+    city TEXT NOT NULL,
+    signal TEXT NOT NULL,
+    uplift_pct REAL,
+    start_day TEXT NOT NULL,
+    end_day TEXT NOT NULL,
+    simulated INTEGER NOT NULL DEFAULT 1,
     created_by INTEGER,
-    created_by_agent INTEGER NOT NULL DEFAULT 0,
-    donor_approved_by INTEGER,
-    receiver_approved_by INTEGER,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-CREATE TABLE IF NOT EXISTS transfer_batches (
-    transfer_id INTEGER NOT NULL,
-    batch_id INTEGER NOT NULL,
-    quantity INTEGER NOT NULL,
-    dest_batch_id INTEGER,
-    PRIMARY KEY (transfer_id, batch_id)
-);
-CREATE TABLE IF NOT EXISTS transfer_events (
+CREATE TABLE IF NOT EXISTS alert_actions (
     id INTEGER PRIMARY KEY,
-    transfer_id INTEGER NOT NULL,
-    from_state TEXT,
-    to_state TEXT NOT NULL,
-    user_id INTEGER,
-    reason TEXT,
-    at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-CREATE TABLE IF NOT EXISTS handlers (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    placeholder INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS disposition_records (
-    id INTEGER PRIMARY KEY,
-    batch_id INTEGER NOT NULL,
     facility_id INTEGER NOT NULL,
-    condition TEXT NOT NULL,
-    quantity INTEGER NOT NULL,
-    suggested_route TEXT NOT NULL,
-    rule TEXT NOT NULL,
-    route TEXT,
-    status TEXT NOT NULL CHECK (status IN ('flagged','confirmed','handed_over','closed')),
-    flagged_by INTEGER,
-    confirmed_by INTEGER,
-    confirmed_at TEXT,
+    item_id INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('acknowledged','dismissed','drafted_order')),
     reason TEXT,
-    handler_id INTEGER,
-    certificate_ref TEXT,
-    handed_over_at TEXT,
-    closed_at TEXT
+    user_id INTEGER,
+    at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS procurement_drafts (
     id INTEGER PRIMARY KEY,
@@ -161,12 +126,6 @@ CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_events
 BEGIN SELECT RAISE(ABORT, 'audit_events is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_events
 BEGIN SELECT RAISE(ABORT, 'audit_events is append-only'); END;
-CREATE TRIGGER IF NOT EXISTS tev_no_update BEFORE UPDATE ON transfer_events
-BEGIN SELECT RAISE(ABORT, 'transfer_events is append-only'); END;
-CREATE TRIGGER IF NOT EXISTS tev_no_delete BEFORE DELETE ON transfer_events
-BEGIN SELECT RAISE(ABORT, 'transfer_events is append-only'); END;
-CREATE TRIGGER IF NOT EXISTS mov_no_update BEFORE UPDATE ON stock_movements
-BEGIN SELECT RAISE(ABORT, 'stock_movements is append-only'); END;
 """
 
 
